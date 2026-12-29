@@ -114,6 +114,7 @@ struct Lobby: View {
                     }
                 }
             }
+            .disabled(session.busy)
             .navigationTitle("回响")
             .toolbar { NavigationLink("离线体验") { Tour() } }
             .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -121,7 +122,10 @@ struct Lobby: View {
             .background(LinearGradient(colors: [.indigo.opacity(0.17), .cyan.opacity(0.06), .clear], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea())
             .safeAreaInset(edge: .bottom) {
                 if session.busy {
-                    Button("取消连接") { session.close() }.buttonStyle(.glass).padding()
+                    VStack(spacing: 10) {
+                        ProgressView(session.status)
+                        Button("取消连接") { session.close() }.buttonStyle(.glass)
+                    }.padding().glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24)).padding()
                 } else if !account || loggedIn {
                     Button(action: connect) {
                         Label("连接服务器", systemImage: "waveform").frame(maxWidth: .infinity)

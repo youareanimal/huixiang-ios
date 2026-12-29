@@ -23,6 +23,13 @@ private final class Capture {
     }
     deinit { opus_encoder_destroy(encoder) }
 
+    func install(on input: AVAudioInputNode, format: AVAudioFormat) {
+        // Keep the render callback outside main-actor isolation.
+        input.installTap(onBus: 0, bufferSize: 960, format: format) { [self] buffer, _ in
+            consume(buffer)
+        }
+    }
+
     func consume(_ buffer: AVAudioPCMBuffer) {
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 48000 / buffer.format.sampleRate) + 64
         guard let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: capacity) else { return }
@@ -55,11 +62,27 @@ private final class Capture {
     }
 }
 
-final class Voice {
+@MainActor final class Voice {
     private let engine = AVAudioEngine()
     private var players = [Int: AVAudioPlayerNode]()
     private var decoders = [Int: OpaquePointer]()
     private var capture: Capture?
+    private var queuedFrames: [Int: Int] = [:]
+    private var lastPacket: [Int: ContinuousClock.Instant] = [:]
+
+    private func release(_ id: Int) {
+        if let player = players.removeValue(forKey: id) {
+            player.stop()
+            engine.detach(player)
+        }
+        if let decoder = decoders.removeValue(forKey: id) { opus_decoder_destroy(decoder) }
+        queuedFrames[id] = nil
+        lastPacket[id] = nil
+    }
+
+    func silence() {
+        for id in Array(players.keys) { release(id) }
+    }
 
     private func activate() throws {
         let session = AVAudioSession.sharedInstance()
@@ -68,15 +91,30 @@ final class Voice {
         try session.setActive(true)
     }
 
+    private var levels: [Int: Float] = [:]
+
+    func configure(_ levels: [Int: Float]) {
+        self.levels = levels
+        for (id, player) in players {
+            player.volume = levels[id] ?? 1
+        }
+    }
+
     func play(_ data: Data) throws {
         guard data.count > 4, data[0] == 2, [4,5].contains(data[1]) else { return }
         let id = Int(data[2]) * 256 + Int(data[3])
+        let volume = levels[id] ?? 1
+        guard volume > 0 else { return }
         if players[id] == nil {
-            if players.count >= 64 { return }
+            for (old, time) in lastPacket where time.duration(to: .now) > .seconds(10) {
+                release(old)
+            }
+            guard players.count < 64 else { return }
             if !engine.isRunning { try activate() }
             guard let decoder = opus_decoder_create(48000, 1, nil) else { return }
             decoders[id] = decoder
             let player = AVAudioPlayerNode()
+            player.volume = volume
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: mono)
             players[id] = player
@@ -84,11 +122,24 @@ final class Voice {
         guard let player = players[id], let decoder = decoders[id],
               let buffer = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 5760),
               let pcm = buffer.floatChannelData else { return }
+        lastPacket[id] = .now
         let count = opus_decode_float(decoder, Array(data.dropFirst(4)), Int32(data.count - 4), pcm[0], 5760, 0)
         guard count > 0 else { return }
         buffer.frameLength = AVAudioFrameCount(count)
         if !engine.isRunning { try engine.start() }
-        player.scheduleBuffer(buffer)
+        // Bound per-speaker latency when audio arrives in bursts.
+        let frames = Int(count)
+        if queuedFrames[id, default: 0] + frames > 11520 {
+            release(id)
+            return
+        }
+        queuedFrames[id, default: 0] += frames
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak player] _ in
+            Task { @MainActor in
+                guard let self, let player, self.players[id] === player else { return }
+                self.queuedFrames[id, default: 0] -= frames
+            }
+        }
         if !player.isPlaying { player.play() }
     }
 
@@ -100,9 +151,7 @@ final class Voice {
         guard format.sampleRate > 0, format.channelCount > 0 else { throw CocoaError(.coderInvalidValue) }
         let capture = try Capture(format, socket, codec, automatic)
         self.capture = capture
-        input.installTap(onBus: 0, bufferSize: 960, format: format) { buffer, _ in
-            capture.consume(buffer)
-        }
+        capture.install(on: input, format: format)
         if !engine.isRunning { try engine.start() }
     }
 
@@ -116,10 +165,7 @@ final class Voice {
     func stop() {
         end()
         engine.stop()
-        for player in players.values { player.stop(); engine.detach(player) }
-        players.removeAll()
-        for decoder in decoders.values { opus_decoder_destroy(decoder) }
-        decoders.removeAll()
+        silence()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }

@@ -10,44 +10,136 @@ import Combine
     @Published var identities = [Identity]()
     @Published var selected = ""
     @Published var bookmarks = [Bookmark]()
-    @Published var messages = [Chat]()
+    @Published var transcript = Transcript()
+    @Published var moreHistory = false
+    @Published var loadingHistory = false
+    @Published var status = "正在连接…"
+    private struct Target {
+        let gateway: String
+        let token: String
+        let command: [String: Any]
+        let account: String
+    }
+    private var target: Target?
+    private var gatewayToken = ""
+    private var retry = RetryPolicy()
+    private var retryTask: Task<Void, Never>?
+    private var timeout: Task<Void, Never>?
+    private var lastFrame = ContinuousClock.now
+    private var canResume = false
+    private var waitingForIdentity = false
+    private var previouslyConnected = false
+    private var micGeneration = 0
     @Published var files = [Entry]()
     @Published var directory = "/"
     @Published var automatic = false
     @Published var mic = false
     @Published var muted = false
+    @Published var drafts: [ThreadKey: String] = [:]
+    @Published private(set) var volumes: [String: Int] = [:]
     private var socket: URLSessionWebSocketTask?
     private var origin: URL?
     private let voice = Voice()
-    private let network = URLSession(configuration: .ephemeral)
+    private var network = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
     var connected: Bool { state?.phase == "connected" }
 
-    func close() {
+    private func resetTransport() {
+        timeout?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
-        origin = nil
         state = nil
+        files = []
+        directory = "/"
+        micGeneration += 1
+        mic = false
+        voice.stop()
+        waitingForIdentity = false
+        loadingHistory = false
+        moreHistory = false
+        transcript.visible = nil
+    }
+
+    func close() {
+        retryTask?.cancel()
+        retryTask = nil
+        retry = RetryPolicy()
+        resetTransport()
+        let previous = network
+        if let origin, canResume {
+            var request = URLRequest(url: origin.appending(path: "account/resume"))
+            request.httpMethod = "DELETE"
+            previous.dataTask(with: request).resume()
+            previous.finishTasksAndInvalidate()
+        } else { previous.invalidateAndCancel() }
+        network = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        canResume = false
+        previouslyConnected = false
+        target = nil
+        gatewayToken = ""
+        origin = nil
         busy = false
         username = ""
         selected = ""
         identities = []
         bookmarks = []
-        messages = []
-        files = []
-        directory = "/"
-        mic = false
+        transcript = Transcript()
+        drafts = [:]
+        volumes = [:]
+        voice.configure([:])
         muted = false
-        voice.stop()
+        status = "正在连接…"
+    }
+
+    private func failed(_ error: Error, on ws: URLSessionWebSocketTask) {
+        guard socket === ws else { return }
+        let code = (error as? URLError)?.code
+        let permanent = error is DecodingError || code == .userAuthenticationRequired ||
+            code == .serverCertificateUntrusted || ws.closeCode == .policyViolation
+        guard previouslyConnected, !permanent, let target,
+              target.account.isEmpty || canResume, let delay = retry.nextDelay() else {
+            close()
+            notice = error.localizedDescription
+            return
+        }
+        resetTransport()
+        busy = true
+        status = "连接中断，" + String(delay) + " 秒后重试（" + String(retry.attempts) + "/5）"
+        retryTask = Task {
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
+            status = "正在重新连接…"
+            open(target.gateway, token: target.token, command: target.command)
+        }
+    }
+
+    private func armTimeout(_ ws: URLSessionWebSocketTask) {
+        timeout?.cancel()
+        timeout = Task {
+            do { try await Task.sleep(for: .seconds(40)) } catch { return }
+            if busy { failed(URLError(.timedOut), on: ws) }
+        }
     }
 
     func start(_ gateway: String, token: String, command: [String: Any]) {
         guard !busy else { return }
         notice = ""
-        if socket != nil && !username.isEmpty {
+        if let socket, !username.isEmpty {
+            guard command["t"] as? String == "connect", let origin else { return }
+            target = Target(gateway: origin.absoluteString, token: gatewayToken, command: command, account: username)
             busy = true
+            armTimeout(socket)
             send(command)
             return
         }
+        if socket != nil { close() }
+        target = nil
+        if command["guest"] as? Bool == true {
+            target = Target(gateway: gateway, token: token, command: command, account: "")
+        }
+        open(gateway, token: token, command: command)
+    }
+
+    private func open(_ gateway: String, token: String, command: [String: Any]) {
         guard var parts = URLComponents(string: gateway), parts.scheme == "https",
               parts.host != nil, parts.user == nil, parts.password == nil,
               ["","/"].contains(parts.path), parts.query == nil, parts.fragment == nil,
@@ -55,7 +147,8 @@ import Combine
         parts.scheme = "wss"
         parts.path = "/ws"
         guard let url = parts.url else { return }
-        if socket != nil { close() }
+        gatewayToken = token
+        waitingForIdentity = previouslyConnected && target?.account.isEmpty == false
         var command = command
         if command["guest"] as? Bool == true {
             command["identity"] = Guest.read(base)
@@ -64,25 +157,34 @@ import Combine
         let ws = network.webSocketTask(with: url)
         socket = ws
         busy = true
+        lastFrame = .now
+        armTimeout(ws)
         ws.resume()
         Task {
             while socket === ws {
                 try? await Task.sleep(for: .seconds(20))
                 guard socket === ws else { return }
+                if lastFrame.duration(to: .now) > .seconds(55) {
+                    failed(URLError(.timedOut), on: ws)
+                    return
+                }
                 send(["t":"ping","v":Int(Date().timeIntervalSince1970)])
             }
         }
         Task {
             do {
+                guard ws === socket else { return }
                 if !token.isEmpty {
                     try await ws.send(.string(Self.json(["t":"auth","token":token])))
                     guard case .string(let reply) = try await ws.receive(),
                           Self.object(reply)?["t"] as? String == "ready" else { throw URLError(.userAuthenticationRequired) }
                 }
-                try await ws.send(.string(Self.json(command)))
+                guard socket === ws else { return }
+                if !waitingForIdentity { try await ws.send(.string(Self.json(command))) }
                 while ws === socket {
                     let frame = try await ws.receive()
                     guard ws === socket else { return }
+                    lastFrame = .now
                     switch frame {
                     case .string(let text): try receive(text)
                     case .data(let data):
@@ -95,8 +197,7 @@ import Combine
                 }
             } catch {
                 guard ws === socket else { return }
-                close()
-                notice = error.localizedDescription
+                failed(error, on: ws)
             }
         }
     }
@@ -110,8 +211,9 @@ import Combine
     func send(_ map: [String:Any]) {
         guard let ws = socket, let text = try? Self.json(map) else { return }
         Task {
+            guard ws === socket else { return }
             do { try await ws.send(.string(text)) }
-            catch { if socket === ws { close(); notice = error.localizedDescription } }
+            catch { failed(error, on: ws) }
         }
     }
     func receive(_ text: String) throws {
@@ -120,9 +222,24 @@ import Combine
         let data = Data(text.utf8)
         if let message = packet["error"] as? String, !message.isEmpty {
             notice = message
-            busy = false
+            if packet["t"] as? String == "history" { loadingHistory = false }
+            if packet["t"] as? String == "state" {
+                busy = false
+                if previouslyConnected && !connected { close(); return }
+            }
         }
         switch packet["t"] as? String {
+        case "remember":
+            guard let id = packet["resume"] as? String, let origin, let ws = socket else { return }
+            var request = URLRequest(url: origin.appending(path: "account/resume"))
+            request.httpMethod = "POST"
+            request.httpBody = Data(id.utf8)
+            let client = network
+            Task {
+                guard ws === socket else { return }
+                let response = try? await client.data(for: request).1
+                if ws === socket { canResume = (response as? HTTPURLResponse)?.statusCode == 204 }
+            }
         case "identity":
             if let origin, username.isEmpty, let value = packet["v"] as? String {
                 Guest.store(value, for: origin)
@@ -136,16 +253,20 @@ import Combine
                 record["mode"] = 2
                 return try decoder.decode(Chat.self, from: JSONSerialization.data(withJSONObject: record))
             }
-            for item in history where !messages.contains(where: { $0.channel == item.channel && $0.mode == 2 && $0.time == item.time && $0.text == item.text && $0.from == item.from }) {
-                messages.append(item)
-            }
-            messages.sort { $0.time < $1.time }
+            transcript.merge(history)
+            loadingHistory = false
+            moreHistory = !history.isEmpty && packet["more"] as? Bool == true && transcript.lines.count < 2000
         case "state":
             let next = try decoder.decode(Snapshot.self, from: data)
             let changed = !connected || state?.ownChannel != next.ownChannel
             if next.phase == "connected" {
                 busy = false
+                previouslyConnected = true
+                retry = RetryPolicy()
+                timeout?.cancel()
                 if changed {
+                    moreHistory = false
+                    loadingHistory = true
                     microphone(false)
                     voice.stop()
                     send(["t":"history","channel":next.ownChannel,"before":0,"limit":50])
@@ -158,6 +279,7 @@ import Combine
                 return
             }
             state = next
+            applyVolumes()
         case "account":
             let phase = packet["phase"] as? String
             if phase == "signedIn" {
@@ -166,15 +288,25 @@ import Combine
                 if !identities.contains(where: { $0.id == selected }) {
                     selected = identities.first { $0.name.lowercased() == "default" }?.id ?? identities.first?.id ?? ""
                 }
-                if !connected { busy = false }
+                if waitingForIdentity, let target {
+                    if packet["identitiesLoading"] as? Bool == true { return }
+                    guard username == target.account, let id = target.command["cloudIdentityId"] as? String,
+                          identities.contains(where: { $0.id == id }) else {
+                        close()
+                        notice = "无法恢复原账号身份，请重新登录"
+                        return
+                    }
+                    selected = id
+                    waitingForIdentity = false
+                    send(target.command)
+                } else if target == nil { busy = false }
             } else if phase == "guest", packet["error"] is String { close() }
         case "bookmarks":
             if let list = packet["items"] as? [Any] {
                 bookmarks = try decoder.decode([Bookmark].self, from: JSONSerialization.data(withJSONObject:list))
             }
         case "chat":
-            messages.append(try decoder.decode(Chat.self, from: data))
-            if messages.count > 500 { messages.removeFirst() }
+            transcript.append(try decoder.decode(Chat.self, from: data), ownID: state?.ownId ?? 0)
         case "poke": notice = "\(packet["name"] as? String ?? "成员") 戳了你"
         case "files":
             if packet["cid"] as? Int == state?.ownChannel, packet["path"] as? String == directory,
@@ -184,7 +316,47 @@ import Combine
         default: break
         }
     }
+    func setVolume(_ percent: Int, for uid: String) {
+        guard !uid.isEmpty else { return }
+        volumes[uid] = min(100, max(0, percent))
+        applyVolumes()
+    }
+
+    private func applyVolumes() {
+        var levels: [Int: Float] = [:]
+        for member in state?.current?.clients ?? [] {
+            if let value = volumes[member.uid] { levels[member.id] = Float(value) / 100 }
+        }
+        voice.configure(levels)
+    }
+
+    func toggleOutput() {
+        muted.toggle()
+        if muted {
+            microphone(false)
+            voice.silence()
+        } else {
+            send(["t":"mute","input":!mic,"output":false])
+        }
+    }
+
+    func audioInterrupted() {
+        guard connected else { return }
+        microphone(false)
+        voice.stop()
+    }
+
+    func earlierMessages() {
+        guard !loadingHistory, moreHistory, let state,
+              let first = transcript.lines.first(where: { $0.thread == .channel(state.ownChannel) }) else { return }
+        loadingHistory = true
+        send(["t":"history", "channel":state.ownChannel, "before":first.time, "limit":50])
+    }
+
     func microphone(_ enabled: Bool) {
+        micGeneration += 1
+        let generation = micGeneration
+        guard !enabled || (connected && !muted) else { return }
         mic = enabled
         if !enabled {
             voice.end()
@@ -198,7 +370,7 @@ import Combine
         }
         Task {
             let allowed = await AVAudioApplication.requestRecordPermission()
-            guard mic, ws === socket else { return }
+            guard mic, generation == micGeneration, ws === socket else { return }
             do {
                 guard allowed else { throw URLError(.noPermissionsToReadFile) }
                 try voice.record(codec: UInt8(codec), socket: ws, automatic: automatic)
