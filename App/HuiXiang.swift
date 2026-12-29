@@ -115,6 +115,7 @@ struct Lobby: View {
                 }
             }
             .navigationTitle("回响")
+            .toolbar { NavigationLink("离线体验") { Tour() } }
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .scrollContentBackground(.hidden)
             .background(LinearGradient(colors: [.indigo.opacity(0.17), .cyan.opacity(0.06), .clear], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea())
