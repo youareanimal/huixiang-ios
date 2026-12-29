@@ -8,6 +8,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: swiftc App/Models.swift Tests/Smoke.swift -o smoke && ./smoke
-      - run: brew install xcodegen
+      - run: brew install xcodegen opus
+      - run: rustup update stable && rustup default stable
+      - run: OPUS_LIB_DIR="$(brew --prefix opus)/lib" cargo test --locked --manifest-path Native/Cargo.toml
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
       - run: xcodegen generate
       - run: xcodebuild -project HuiXiang.xcodeproj -scheme HuiXiang -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build

@@ -11,6 +11,8 @@ struct Room: View {
     @State private var tab = 0
     @State private var locked: Channel?
     @State private var password = ""
+    @AppStorage("backgroundVoice") private var backgroundVoice = true
+    @AppStorage("backgroundMic") private var backgroundMic = false
     @AppStorage("ptt") private var ptt = false
     var body: some View {
         TabView(selection: $tab) {
@@ -30,6 +32,7 @@ struct Room: View {
                     .searchable(text: $search, prompt: "搜索频道或成员")
                     .toolbar {
                         Menu {
+                            NavigationLink("语音与通知") { Preferences() }
                             Button("创建频道") { operation = .create(0) }
                             Toggle("语音活动检测", isOn: $session.automatic)
                                 .onChange(of: session.automatic) { session.microphone(false) }
@@ -52,8 +55,12 @@ struct Room: View {
                     NavigationStack { Friends() }
                 }.badge(session.inbox.unread.values.reduce(0, +))
             }
-            Tab("文件", systemImage: "folder", value: 2) { Files(channel: snapshot.ownChannel) }
+            if !session.direct {
+                Tab("视频", systemImage: "video", value: 4) { VideoPanel(video: session.video, snapshot: snapshot) }
+                Tab("文件", systemImage: "folder", value: 2) { Files(channel: snapshot.ownChannel) }
+            }
         }
+        .safeAreaInset(edge: .top) { SharingIndicator(video: session.video) }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
             if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
                 session.audioInterrupted()
@@ -66,6 +73,8 @@ struct Room: View {
             }
         }
         .onChange(of: phase) {
+            if phase == .background { session.background(allowVoice: backgroundVoice, allowMic: backgroundMic && !ptt) }
+            if phase == .active { session.foreground() }
             if phase != .active && ptt { session.microphone(false) }
         }
         .onChange(of: tab) {
@@ -100,7 +109,7 @@ struct Room: View {
             .padding(.leading, CGFloat(min(depth, 5)) * 12)
             ForEach(channel.clients) { member in
                 Menu {
-                    if member.id != snapshot.ownId {
+                    if member.id != snapshot.ownId && (!session.direct || !member.uid.isEmpty) {
                         Button("移出服务器", role: .destructive) { operation = .kick(member) }
                         Button("封禁", role: .destructive) { operation = .ban(member) }
                     }
@@ -121,8 +130,9 @@ struct Room: View {
                     Button("戳一戳") { session.send(["t":"poke","clid":member.id]) }
                 } label: {
                     HStack {
-                        Image(systemName: member.talking ? "waveform.circle.fill" : "person.circle")
-                            .foregroundStyle(member.talking ? Color.green : Color.secondary)
+                        let talking = member.talking || session.speakers.contains(member.id)
+                        Image(systemName: talking ? "waveform.circle.fill" : "person.circle")
+                            .foregroundStyle(talking ? Color.green : Color.secondary)
                         Text(member.nickname).foregroundStyle(.primary)
                         Spacer()
                         if let level = session.volumes[member.uid], level < 100 {

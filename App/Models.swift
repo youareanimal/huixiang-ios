@@ -4,6 +4,7 @@ struct Member: Decodable, Identifiable {
     let id: Int
     let nickname: String
     let uid: String
+    var streaming: Bool?
     let talking, inputMuted, outputMuted, away: Bool
 }
 struct Channel: Decodable, Identifiable {

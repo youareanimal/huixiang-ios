@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Copus
 
 private let mono = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
@@ -6,13 +7,13 @@ private let mono = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 
 private final class Capture {
     let encoder: OpaquePointer
     let converter: AVAudioConverter
-    let socket: URLSessionWebSocketTask
+    let socket: VoiceTransport
     let codec: UInt8
     let automatic: Bool
     private var hangover = 0
     private var samples = [Float]()
 
-    init(_ source: AVAudioFormat, _ socket: URLSessionWebSocketTask, _ codec: UInt8, _ automatic: Bool) throws {
+    init(_ source: AVAudioFormat, _ socket: VoiceTransport, _ codec: UInt8, _ automatic: Bool) throws {
         guard let converter = AVAudioConverter(from: source, to: mono),
               let encoder = opus_encoder_create(48000, 1, 2048, nil) else { throw CocoaError(.coderInvalidValue) }
         self.converter = converter
@@ -48,7 +49,7 @@ private final class Capture {
                 if power > 0.0001 { hangover = 15 }
                 else if hangover > 0 {
                     hangover -= 1
-                    if hangover == 0 { socket.send(.data(Data([1, codec]))) { _ in } }
+                    if hangover == 0 { socket.transmit(Data([1, codec])) }
                 }
                 if hangover == 0 { samples.removeFirst(960); continue }
             }
@@ -56,7 +57,7 @@ private final class Capture {
             let n = opus_encode_float(encoder, samples, 960, &packet, 1275)
             samples.removeFirst(960)
             if n > 0 {
-                socket.send(.data(Data([1, codec]) + Data(packet.prefix(Int(n))))) { _ in }
+                socket.transmit(Data([1, codec]) + Data(packet.prefix(Int(n))))
             }
         }
     }
@@ -84,9 +85,13 @@ private final class Capture {
         for id in Array(players.keys) { release(id) }
     }
 
-    private func activate() throws {
+    private func activate(recording: Bool = false) throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        if recording {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        } else {
+            try session.setCategory(.playback, mode: .spokenAudio)
+        }
         try session.setPreferredSampleRate(48000)
         try session.setActive(true)
     }
@@ -138,15 +143,25 @@ private final class Capture {
             Task { @MainActor in
                 guard let self, let player, self.players[id] === player else { return }
                 self.queuedFrames[id, default: 0] -= frames
+                if self.queuedFrames[id] == 0 { player.pause() }
             }
         }
-        if !player.isPlaying { player.play() }
+        if !player.isPlaying {
+            // Hold two 20 ms frames before the first render of a talk burst.
+            let when = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.04)
+            player.play(at: AVAudioTime(hostTime: when))
+        }
     }
 
-    func record(codec: UInt8, socket: URLSessionWebSocketTask, automatic: Bool) throws {
+    func record(codec: UInt8, socket: VoiceTransport, automatic: Bool) throws {
         guard capture == nil else { return }
-        try activate()
+        silence()
+        engine.stop()
+        try activate(recording: true)
         let input = engine.inputNode
+        if !input.isVoiceProcessingEnabled {
+            try input.setVoiceProcessingEnabled(true)
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw CocoaError(.coderInvalidValue) }
         let capture = try Capture(format, socket, codec, automatic)
@@ -158,8 +173,12 @@ private final class Capture {
     func end() {
         guard let capture else { return }
         engine.inputNode.removeTap(onBus: 0)
-        capture.socket.send(.data(Data([1, capture.codec]))) { _ in }
+        capture.socket.transmit(Data([1, capture.codec]))
         self.capture = nil
+        engine.stop()
+        silence()
+        try? engine.inputNode.setVoiceProcessingEnabled(false)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     func stop() {

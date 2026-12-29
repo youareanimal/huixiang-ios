@@ -38,6 +38,12 @@ import Combine
     @Published var muted = false
     @Published var drafts: [ThreadKey: String] = [:]
     @Published private(set) var volumes: [String: Int] = [:]
+    @Published private(set) var speakers = Set<Int>()
+    private var spokeAt: [Int: ContinuousClock.Instant] = [:]
+    private var link: DirectLink?
+    var direct: Bool { link != nil }
+    let video = Video()
+    private var suspendedAudio = false
     private var socket: URLSessionWebSocketTask?
     private var origin: URL?
     private let voice = Voice()
@@ -68,6 +74,12 @@ import Combine
     }
 
     private func resetTransport() {
+        video.stop(notify: false)
+        suspendedAudio = false
+        speakers.removeAll()
+        spokeAt.removeAll()
+        link?.close()
+        link = nil
         cloudDeadlines.values.forEach { $0.cancel() }
         cloudDeadlines.removeAll()
         timeout?.cancel()
@@ -151,6 +163,69 @@ import Combine
         }
     }
 
+    func startDirect(_ config: [String:Any]) {
+        guard !busy, let identityKey = URL(string:"huixiang://direct-guest") else { return }
+        close()
+        origin = identityKey
+        var options = config
+        options["identity"] = Guest.read(identityKey)
+        do {
+            let transport = try DirectLink(Data(try Self.json(options).utf8))
+            link = transport
+            busy = true
+            status = "正在直连 TeamSpeak…"
+            Task {
+                var deadline = ContinuousClock.now.advanced(by: .seconds(60))
+                do {
+                    while link === transport {
+                        for _ in 0..<32 {
+                            guard let frame = try transport.next() else { break }
+                            if frame.first == 2 { play(frame) }
+                            else { try receive(String(decoding: frame, as: UTF8.self)) }
+                            guard link === transport else { return }
+                        }
+                        if !spokeAt.isEmpty {
+                            let now = ContinuousClock.now
+                            for (id, last) in spokeAt where last.duration(to: now) > .milliseconds(350) {
+                                speakers.remove(id)
+                                spokeAt.removeValue(forKey: id)
+                            }
+                        }
+                        if connected { deadline = .now.advanced(by: .seconds(60)) }
+                        else if ContinuousClock.now > deadline { throw URLError(.timedOut) }
+                        try await Task.sleep(for: .milliseconds(12))
+                    }
+                } catch {
+                    guard link === transport else { return }
+                    close()
+                    notice = error.localizedDescription
+                }
+            }
+        } catch { close(); notice = error.localizedDescription }
+    }
+
+    func background(allowVoice: Bool, allowMic: Bool) {
+        video.stop()
+        if !allowVoice || !allowMic { microphone(false) }
+        if !allowVoice {
+            suspendedAudio = true
+            voice.stop()
+        }
+    }
+
+    func foreground() { suspendedAudio = false }
+
+    private func play(_ data: Data) {
+        if direct && data.count > 4 {
+            let id = Int(data[2]) * 256 + Int(data[3])
+            spokeAt[id] = .now
+            if !speakers.contains(id) { speakers.insert(id) }
+        }
+        guard connected, !muted, !suspendedAudio else { return }
+        do { try voice.play(data) }
+        catch { muted = true; microphone(false); notice = error.localizedDescription }
+    }
+
     func start(_ gateway: String, token: String, command: [String: Any]) {
         guard !busy else { return }
         notice = ""
@@ -219,10 +294,7 @@ import Combine
                     switch frame {
                     case .string(let text): try receive(text)
                     case .data(let data):
-                        if connected && !muted {
-                            do { try voice.play(data) }
-                            catch { muted = true; microphone(false); notice = error.localizedDescription }
-                        }
+                        play(data)
                     @unknown default: break
                     }
                 }
@@ -240,6 +312,10 @@ import Combine
         try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String:Any]
     }
     func send(_ map: [String:Any]) {
+        if let link {
+            if let value = try? Self.json(map) { link.transmit(Data(value.utf8)) }
+            return
+        }
         guard let ws = socket, let text = try? Self.json(map) else { return }
         Task {
             guard ws === socket else { return }
@@ -262,7 +338,12 @@ import Combine
                     inbox.error = "无法确认对方身份，已停止打开会话"
                     return
                 }
+                let before = inbox.unread
                 inbox.apply(event)
+                if let room = event.roomId, let line = event.message,
+                   inbox.unread[room, default: 0] > (before[room] ?? 0) {
+                    Alerts.post("好友云消息", detail: line.displayText, group: "cloud")
+                }
             } catch {
                 inbox.fetching.removeAll()
                 inbox.error = "好友数据格式不兼容，请更新网关"
@@ -278,6 +359,17 @@ import Combine
             }
         }
         switch packet["t"] as? String {
+        case "disconnect":
+            close()
+            notice = packet["error"] as? String ?? "已断开"
+        case "recovering":
+            microphone(false)
+            voice.stop()
+            state = nil
+            busy = true
+            status = "正在恢复直连…"
+        case "stream":
+            video.receive(packet, members: Set(state?.current?.clients.map { $0.id } ?? []))
         case "remember":
             guard let id = packet["resume"] as? String, let origin, let ws = socket else { return }
             var request = URLRequest(url: origin.appending(path: "account/resume"))
@@ -315,10 +407,18 @@ import Combine
                 timeout?.cancel()
                 if changed {
                     moreHistory = false
-                    loadingHistory = true
+                    speakers.removeAll()
+                    spokeAt.removeAll()
+                    video.stop()
+                    video.signal = { [weak self] payload in
+                        var message = payload
+                        message["t"] = "stream"
+                        self?.send(message)
+                    }
+                    loadingHistory = !direct
                     microphone(false)
                     voice.stop()
-                    send(["t":"history","channel":next.ownChannel,"before":0,"limit":50])
+                    if !direct { send(["t":"history","channel":next.ownChannel,"before":0,"limit":50]) }
                     files = []
                     directory = "/"
                 }
@@ -328,6 +428,7 @@ import Combine
                 return
             }
             state = next
+            if video.mode != nil { video.reconcile(Set(next.current?.clients.map { $0.id } ?? [])) }
             applyVolumes()
         case "account":
             let phase = packet["phase"] as? String
@@ -355,8 +456,14 @@ import Combine
                 bookmarks = try decoder.decode([Bookmark].self, from: JSONSerialization.data(withJSONObject:list))
             }
         case "chat":
-            transcript.append(try decoder.decode(Chat.self, from: data), ownID: state?.ownId ?? 0)
-        case "poke": notice = "\(packet["name"] as? String ?? "成员") 戳了你"
+            let line = try decoder.decode(Chat.self, from: data)
+            transcript.append(line, ownID: state?.ownId ?? 0)
+            if line.from != state?.ownId && (line.mode == 1 || UserDefaults.standard.bool(forKey: "channelAlerts")) {
+                Alerts.post(line.mode == 1 ? "收到私聊" : "频道消息", detail: line.name + " · " + line.text, group: "server")
+            }
+        case "poke":
+            Alerts.post("收到戳一戳", detail: packet["name"] as? String ?? "成员", group: "poke")
+            notice = "\(packet["name"] as? String ?? "成员") 戳了你"
         case "files":
             if packet["cid"] as? Int == state?.ownChannel, packet["path"] as? String == directory,
                let list = packet["entries"] as? [Any] {
@@ -412,14 +519,15 @@ import Combine
             send(["t":"mute","input":true,"output":muted])
             return
         }
-        guard let ws = socket, let codec = state?.current?.codec, [4,5].contains(codec) else {
+        let transport: VoiceTransport? = link.map { $0 as VoiceTransport } ?? socket.map { $0 as VoiceTransport }
+        guard let ws = transport, let codec = state?.current?.codec, [4,5].contains(codec) else {
             mic = false
             notice = "当前频道不支持 Opus"
             return
         }
         Task {
             let allowed = await AVAudioApplication.requestRecordPermission()
-            guard mic, generation == micGeneration, ws === socket else { return }
+            guard mic, generation == micGeneration, connected else { return }
             do {
                 guard allowed else { throw URLError(.noPermissionsToReadFile) }
                 try voice.record(codec: UInt8(codec), socket: ws, automatic: automatic)

@@ -2,20 +2,32 @@
 
 SwiftUI 客户端开发版，最低 iOS 26。采用系统 TabView、导航栏和 Liquid Glass 控件。参考 Android 仓库 youareanimal/huixiang（5fb9fd4），网络协议对应 youareanimal/huixiang-web（a9c02ad）的 Gateway.kt 和 WebSession.kt。没有内嵌网页。
 
+## 连接模式
+
+- 「原生直连」通过 Rust 静态库 tsclientlib 和 UDP 连接 TeamSpeak，支持游客身份、服务器和频道密码、频道树、频道管理、暂离、文字、戳一戳及 Opus 语音。直连身份单独保存在本机钥匙串，不上传给网关。历史仅保留当前会话，网络恢复由协议库负责。
+- 「回响网关」保留账号同步、云好友、频道历史、文件传输和视频等功能。网关需要与 huixiang-web 的协议兼容。客户端不会在直连失败后自动切换到网关。
+
 ## 编译
 
-在安装 Xcode 26 和 Homebrew 的 Mac 上运行以下命令。
+在安装 Xcode 26、Homebrew 和 rustup 的 Mac 上运行以下命令。
 
 ```sh
-brew install xcodegen
+brew install xcodegen opus
+rustup default stable
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+OPUS_LIB_DIR="$(brew --prefix opus)/lib" cargo test --locked --manifest-path Native/Cargo.toml
 swiftc App/Models.swift Tests/Smoke.swift -o /tmp/huixiang-smoke && /tmp/huixiang-smoke
 xcodegen generate
 open HuiXiang.xcodeproj
 ```
 
-首次构建需要联网拉取 swift-opus 及其 libopus 子模块。选择 iPhone 模拟器运行。真机需要在 Signing & Capabilities 设置团队及可用的 Bundle ID。工程由 project.yml 生成，请修改配置文件后重新生成。GitHub Actions 负责无签名构建和模型测试。
+首次构建会拉取 Cargo.lock 中的 Rust 依赖、WebRTC 和 swift-opus。Native/build.sh 根据 Xcode 的平台及架构构建静态库，最终的 Opus 实现来自 SwiftPM Copus。选择 iPhone 模拟器运行。真机需要在 Signing & Capabilities 设置团队及可用的 Bundle ID。工程由 project.yml 生成，请修改配置文件后重新生成。GitHub Actions 负责无签名构建和模型测试。
 
-## 联调
+## 直连验收
+
+在测试服务器上使用原生直连，输入测试昵称和地址。检查自有频道和成员列表、切换加密口令频道、与另一客户端双向收发文字和 Opus 语音。仅在获授权的测试频道验证管理操作。重新打开后检查身份是否保持。Rust 测试验证桥接内存交接、错误输入及回环 UDP 首包，不能替代真实服务器验收。
+
+## 网关联调
 
 1. 部署自己的回响 Web 网关，使用有效 HTTPS 证书，反向代理 /ws 和 /files/。客户端需要输入 HTTPS 根地址。网关启用 ACCESS_TOKEN 时输入相应口令，否则留空。
 2. 仅连接可信网关。它会处理登录凭据、身份、语音和文件。游客身份按网关保存在本机钥匙串。昵称、网关地址和本地收藏保存在偏好设置中。退出连接后需重新登录。
@@ -41,6 +53,13 @@ open HuiXiang.xcodeproj
 - 发送失败或确认超时保留草稿。超时后先检查聊天记录，避免重复发送。加密房间禁发，无法核实对方身份时拒绝打开。
 - Tests/Smoke.swift 覆盖联系人和消息解码、身份不匹配、乱序历史、重复事件、未读计数、发送失败、编辑中的草稿及加密房间禁发。
 
+## 视频、后台与通知
+
+- 网关模式下，在视频页选择摄像头或应用画面。系统授权后，频道内其他用户可以申请观看。摄像头使用前置镜头，ReplayKit 只捕获回响自身的画面。画面可能包含私聊和文件，顶部有停止按钮。共享不采集系统声音，语音单独使用频道麦克风。
+- WebRTC 通过网关传递信令，使用 TeamSpeak STUN 服务，最多同时服务 8 个观看者。未配置 TURN 中继，部分 NAT 环境无法互通。需要两台真机验证视频协商、旋转、停止、换频道和进入后台。
+- 在「语音与通知」设置后台语音和通知。默认允许后台收听，默认后台关麦。视频和按住说话进入后台停止。麦克风打开时启用系统语音处理，播放端在一段语音开始时预留约 40 毫秒缓冲。
+- 本地通知需用户授权，默认不展示正文。后台仍能接收消息时可提醒私聊、好友消息、戳一戳及可选的频道消息。应用被挂起或退出后不保证收到消息。
+
 ## 已知差距
 
-尚未完成原生 TeamSpeak 直连、Android 音频处理和抖动缓冲、屏幕与摄像头串流、加密云消息、后台恢复和通知。需要网关，无法直接复用 Kotlin/JVM 协议模块。未完成真机和服务端验收，不能作为发行版使用。
+未完成 Xcode 全应用编译、签名及双设备联调。直连只支持游客，文件、视频和账号目前依赖网关。尚未实现跨应用屏幕广播、APNs 离线推送和加密云消息解密。安卓版及当前网关对加密房间也仅提供只读占位。打包发布前需核对签名、权限和第三方许可。

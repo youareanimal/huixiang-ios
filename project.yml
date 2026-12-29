@@ -1,5 +1,8 @@
 name: HuiXiang
 packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    revision: bd2581ba9b7303ce058fc29bf8b387736991a930
   Opus:
     url: https://github.com/alta/swift-opus.git
     revision: 6f3cb6bd3ffed1fe5f06d00a962d5c191a50daf8
@@ -10,9 +13,18 @@ targets:
     deploymentTarget: "26.0"
     sources: [App]
     dependencies:
+      - package: WebRTC
       - package: Opus
         product: Copus
+    preBuildScripts:
+      - name: Build TeamSpeak transport
+        script: 'bash "$SRCROOT/Native/build.sh"'
+        basedOnDependencyAnalysis: false
     settings:
+      ENABLE_USER_SCRIPT_SANDBOXING: NO
+      SWIFT_OBJC_BRIDGING_HEADER: Native/Bridge.h
+      OTHER_LDFLAGS: "$(inherited) -lhxvoice -framework Security -framework SystemConfiguration -framework CoreFoundation -lresolv"
+      LIBRARY_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)"
       PRODUCT_BUNDLE_IDENTIFIER: app.huixiang.ios
       SWIFT_VERSION: "5.0"
       MARKETING_VERSION: 0.1.0
@@ -22,5 +34,7 @@ targets:
       properties:
         CFBundleDisplayName: 回响
         UILaunchScreen: {}
+        NSCameraUsageDescription: 允许回响向当前频道共享摄像头画面。
+        NSLocalNetworkUsageDescription: 允许连接局域网中的 TeamSpeak 服务器。
         NSMicrophoneUsageDescription: 允许回响在语音频道中发送你的声音。
         UIBackgroundModes: [audio]

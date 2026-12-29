@@ -1,3 +1,4 @@
 *.xcodeproj/
 App/Info.plist
 .DS_Store
+Native/target/

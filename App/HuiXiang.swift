@@ -22,6 +22,7 @@ import SwiftUI
 
 struct Lobby: View {
     @EnvironmentObject var session: Session
+    @AppStorage("directMode") private var direct = false
     @AppStorage("gateway") private var gateway = ""
     @AppStorage("nickname") private var nick = ""
     @AppStorage("saved") private var saved = ""
@@ -41,11 +42,26 @@ struct Lobby: View {
         NavigationStack {
             Form {
                 Section {
+                    Picker("连接方式", selection: $direct) {
+                        Text("原生直连").tag(true)
+                        Text("回响网关").tag(false)
+                    }.pickerStyle(.segmented).disabled(loggedIn)
+                    .onChange(of: direct) {
+                        account = false
+                        password = ""
+                        channelPass = ""
+                    }
+                } footer: {
+                    if direct { Text("游客直连支持频道管理、文字和 Opus 语音。账号、文件与视频请使用网关。") }
+                }
+                if !direct {
+                Section {
                     TextField("https://网关域名", text: $gateway).keyboardType(.URL)
                     SecureField("访问口令（可选）", text: $token)
                 } header: { Text("回响网关") }
                 footer: { Text("登录凭据、语音和文件会经过该网关。请仅使用你信任的服务器。") }
                 .disabled(loggedIn || session.busy)
+                }
                 Section {
                     if loggedIn {
                         Label(session.username, systemImage: "person.crop.circle.fill")
@@ -59,11 +75,13 @@ struct Lobby: View {
                         }
                         Button("退出账号", role: .destructive) { password = ""; session.close() }
                     } else {
+                        if !direct {
                         Picker("身份", selection: $account) {
                             Text("游客").tag(false)
                             Text("myTeamSpeak").tag(true)
                         }.pickerStyle(.segmented)
-                        if account {
+                        }
+                        if account && !direct {
                             TextField("邮箱", text: $email).keyboardType(.emailAddress)
                             SecureField("密码", text: $pass)
                             SecureField("二步验证码（可选）", text: $otp)
@@ -121,7 +139,12 @@ struct Lobby: View {
             }
             .disabled(session.busy)
             .navigationTitle("回响")
-            .toolbar { NavigationLink("离线体验") { Tour() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink { Preferences() } label: { Image(systemName: "gearshape") }
+                }
+                ToolbarItem(placement: .topBarTrailing) { NavigationLink("离线体验") { Tour() } }
+            }
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .scrollContentBackground(.hidden)
             .background(LinearGradient(colors: [.indigo.opacity(0.17), .cyan.opacity(0.06), .clear], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea())
@@ -136,7 +159,7 @@ struct Lobby: View {
                         Label("连接服务器", systemImage: "waveform").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.glassProminent).controlSize(.large).padding()
-                    .disabled(Endpoint(address) == nil || gateway.isEmpty || (loggedIn ? session.selected.isEmpty : nick.trimmingCharacters(in: .whitespaces).isEmpty))
+                    .disabled(Endpoint(address) == nil || (!direct && gateway.isEmpty) || (loggedIn ? session.selected.isEmpty : nick.trimmingCharacters(in: .whitespaces).isEmpty))
                 }
             }
         }
@@ -148,6 +171,7 @@ struct Lobby: View {
             "nickname":loggedIn ? session.username : nick,"guest":!loggedIn,
             "password":password,"channel":channel,"channelPassword":channelPass]
         if loggedIn { command["cloudIdentityId"] = session.selected }
-        session.start(gateway, token: token, command: command)
+        if direct { session.startDirect(command) }
+        else { session.start(gateway, token: token, command: command) }
     }
 }

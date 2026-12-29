@@ -77,6 +77,7 @@ struct Manage: View {
                 return
             }
             request = ["act":"kick","clid":member.id,"reason":reason,"fromChannel":false]
+            if session.direct { request["expectedUID"] = member.uid }
             if case .ban = action { request["act"] = "ban"; request["seconds"] = seconds }
         }
         request["t"] = "channel"
