@@ -49,6 +49,11 @@ struct Lobby: View {
                 Section {
                     if loggedIn {
                         Label(session.username, systemImage: "person.crop.circle.fill")
+                        NavigationLink {
+                            Friends()
+                        } label: {
+                            Label("好友与云聊天", systemImage: "person.2")
+                        }.badge(session.inbox.unread.values.reduce(0, +))
                         Picker("同步身份", selection: $session.selected) {
                             ForEach(session.identities) { Text($0.name).tag($0.id) }
                         }

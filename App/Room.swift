@@ -47,6 +47,11 @@ struct Room: View {
                 Conversation(snapshot: snapshot, peer: $peer)
             }
             .badge(session.transcript.unread.values.reduce(0, +))
+            if !session.username.isEmpty {
+                Tab("好友", systemImage: "person.2", value: 3) {
+                    NavigationStack { Friends() }
+                }.badge(session.inbox.unread.values.reduce(0, +))
+            }
             Tab("文件", systemImage: "folder", value: 2) { Files(channel: snapshot.ownChannel) }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in

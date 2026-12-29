@@ -88,3 +88,102 @@ struct Transcript {
         lines.sort { $0.time < $1.time }
     }
 }
+
+struct Friend: Decodable, Identifiable {
+    let id, name, subtitle: String
+    let matrixId: String?
+    var displayName: String { name.isEmpty ? id : name }
+}
+
+struct CloudLine: Decodable, Identifiable {
+    let id, sender, body: String
+    let time: Int64
+    let encrypted: Bool
+    var displayText: String { encrypted ? "加密消息，当前客户端无法读取" : body }
+}
+
+struct CloudEvent: Decodable {
+    let t: String
+    let phase, userId, roomId, friendId, peer, error, errorText: String?
+    let loading, encrypted, more, ok: Bool?
+    let items: [Friend]?
+    let messages: [CloudLine]?
+    let message: CloudLine?
+}
+
+struct CloudInbox {
+    var contacts = [Friend]()
+    var loading = false
+    var phase = "idle"
+    var userID = ""
+    var error = ""
+    var rooms: [String: String] = [:]
+    var lines: [String: [CloudLine]] = [:]
+    var drafts: [String: String] = [:]
+    var pending: [String: String] = [:]
+    var more = Set<String>()
+    var locked = Set<String>()
+    var unread: [String: Int] = [:]
+    var fetching = Set<String>()
+    var visibleRoom: String?
+
+    mutating func prepareSend(_ room: String) -> String? {
+        let body = (drafts[room] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard phase == "connected", rooms.values.contains(room), !locked.contains(room),
+              pending[room] == nil, !body.isEmpty, body.utf16.count <= 4096 else { return nil }
+        pending[room] = drafts[room]
+        return body
+    }
+
+    mutating func apply(_ event: CloudEvent) {
+        if let problem = event.errorText ?? event.error, !problem.isEmpty { error = problem }
+        switch event.t {
+        case "contacts":
+            contacts = event.items ?? []
+            loading = event.loading ?? false
+        case "cloud":
+            phase = event.phase ?? "idle"
+            userID = event.userId ?? ""
+            if phase != "connected" {
+                pending.removeAll()
+                fetching.removeAll()
+            }
+        case "cloudChat":
+            let friend = event.friendId ?? ""
+            fetching.remove(friend)
+            guard let room = event.roomId, !room.isEmpty else { return }
+            fetching.remove(room)
+            if !friend.isEmpty {
+                guard let contact = contacts.first(where: { $0.id == friend }),
+                      event.peer == nil || event.peer == contact.matrixId else {
+                    error = "好友身份不匹配，请刷新联系人"
+                    return
+                }
+                rooms[friend] = room
+            }
+            if event.encrypted == true { locked.insert(room) }
+            if event.more == true { more.insert(room) } else { more.remove(room) }
+            merge(event.messages ?? [], in: room)
+        case "cloudMessage":
+            guard let room = event.roomId, let line = event.message,
+                  lines[room]?.contains(where: { $0.id == line.id }) != true else { return }
+            merge([line], in: room)
+            if line.sender != userID && visibleRoom != room { unread[room, default: 0] += 1 }
+        case "cloudSend":
+            guard let room = event.roomId, let sent = pending.removeValue(forKey: room) else { return }
+            if event.ok == true && drafts[room] == sent { drafts[room] = nil }
+        default: break
+        }
+    }
+
+    private mutating func merge(_ page: [CloudLine], in room: String) {
+        var merged = lines[room] ?? []
+        var known = Set(merged.map(\.id))
+        for item in page where known.insert(item.id).inserted {
+            if item.encrypted { locked.insert(room) }
+            merged.append(item)
+        }
+        merged.sort { $0.time < $1.time }
+        lines[room] = merged
+    }
+}

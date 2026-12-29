@@ -3,6 +3,7 @@ import Foundation
 @main enum Smoke {
     static func main() throws {
         recoveryAndChat()
+        try cloudChat()
         precondition(Endpoint("example.org")?.port == 9987)
         precondition(Endpoint("ts3server://example.org?port=9999")?.port == 9999)
         precondition(Endpoint("example.org:70000") == nil)
@@ -43,5 +44,38 @@ extension Smoke {
         precondition(log.lines.count == 3 && log.unread.isEmpty)
         log.append(room, ownID: 2)
         precondition(log.unread.isEmpty)
+    }
+}
+
+extension Smoke {
+    static func cloudChat() throws {
+        var inbox = CloudInbox()
+        func feed(_ raw: String) throws {
+            inbox.apply(try JSONDecoder().decode(CloudEvent.self, from: Data(raw.utf8)))
+        }
+        try feed(#"{"t":"contacts","items":[{"id":"a","name":"小满","subtitle":"","matrixId":"@a:ts"}],"loading":false}"#)
+        try feed(#"{"t":"cloud","phase":"connected","userId":"@me:ts"}"#)
+        try feed(#"{"t":"cloudChat","friendId":"a","roomId":"r","peer":"@b:ts","messages":[]}"#)
+        precondition(inbox.rooms.isEmpty)
+        try feed(#"{"t":"cloudChat","friendId":"a","roomId":"r","peer":"@a:ts","messages":[],"more":true}"#)
+        precondition(inbox.rooms["a"] == "r" && inbox.more.contains("r"))
+        let event = #"{"t":"cloudMessage","roomId":"r","message":{"id":"2","sender":"@a:ts","body":"你好","time":200,"encrypted":false}}"#
+        try feed(event)
+        try feed(event)
+        try feed(#"{"t":"cloudChat","friendId":"","roomId":"r","messages":[{"id":"1","sender":"@a:ts","body":"早","time":100,"encrypted":false}],"more":false}"#)
+        precondition(inbox.unread["r"] == 1 && inbox.lines["r"]?.map(\.id) == ["1","2"])
+        inbox.drafts["r"] = " 你好 "
+        let first = inbox.prepareSend("r")
+        let duplicate = inbox.prepareSend("r")
+        precondition(first == "你好" && duplicate == nil)
+        try feed(#"{"t":"cloudSend","roomId":"r","ok":false,"errorText":"失败"}"#)
+        precondition(inbox.drafts["r"] == " 你好 ")
+        _ = inbox.prepareSend("r")
+        inbox.drafts["r"] = "下一条"
+        try feed(#"{"t":"cloudSend","roomId":"r","ok":true}"#)
+        precondition(inbox.drafts["r"] == "下一条")
+        try feed(#"{"t":"cloudChat","friendId":"","roomId":"r","encrypted":true,"messages":[]}"#)
+        let blocked = inbox.prepareSend("r")
+        precondition(blocked == nil)
     }
 }

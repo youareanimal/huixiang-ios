@@ -10,6 +10,7 @@ import Combine
     @Published var identities = [Identity]()
     @Published var selected = ""
     @Published var bookmarks = [Bookmark]()
+    @Published var inbox = CloudInbox()
     @Published var transcript = Transcript()
     @Published var moreHistory = false
     @Published var loadingHistory = false
@@ -43,7 +44,32 @@ import Combine
     private var network = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
     var connected: Bool { state?.phase == "connected" }
 
+    private var cloudDeadlines: [String: Task<Void, Never>] = [:]
+
+    func watchCloud(_ key: String) {
+        cloudDeadlines[key]?.cancel()
+        cloudDeadlines[key] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(45)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.cloudDeadlines[key] = nil
+            let id = String(key.drop(while: { $0 != ":" }).dropFirst())
+            if key == "connect" {
+                guard self.inbox.phase == "connecting" else { return }
+                self.inbox.phase = "error"
+            } else if key.hasPrefix("send:") {
+                guard self.inbox.pending.removeValue(forKey: id) != nil else { return }
+                self.inbox.error = "未收到发送确认，请核对会话后再重试"
+                return
+            } else {
+                guard self.inbox.fetching.remove(id) != nil else { return }
+            }
+            self.inbox.error = "云聊天请求超时，请重试"
+        }
+    }
+
     private func resetTransport() {
+        cloudDeadlines.values.forEach { $0.cancel() }
+        cloudDeadlines.removeAll()
         timeout?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
@@ -57,6 +83,10 @@ import Combine
         loadingHistory = false
         moreHistory = false
         transcript.visible = nil
+        inbox.visibleRoom = nil
+        inbox.phase = "idle"
+        inbox.pending.removeAll()
+        inbox.fetching.removeAll()
     }
 
     func close() {
@@ -82,6 +112,7 @@ import Combine
         selected = ""
         identities = []
         bookmarks = []
+        inbox = CloudInbox()
         transcript = Transcript()
         drafts = [:]
         volumes = [:]
@@ -220,6 +251,24 @@ import Combine
         guard let packet = Self.object(text) else { return }
         let decoder = JSONDecoder()
         let data = Data(text.utf8)
+        if let kind = packet["t"] as? String,
+           ["contacts", "cloud", "cloudChat", "cloudMessage", "cloudSend"].contains(kind) {
+            do {
+                let event = try decoder.decode(CloudEvent.self, from: data)
+                if kind == "cloudChat", let friend = event.friendId, !friend.isEmpty,
+                   let room = event.roomId, !room.isEmpty, event.peer?.isEmpty != false {
+                    inbox.fetching.remove(friend)
+                    inbox.rooms[friend] = nil
+                    inbox.error = "无法确认对方身份，已停止打开会话"
+                    return
+                }
+                inbox.apply(event)
+            } catch {
+                inbox.fetching.removeAll()
+                inbox.error = "好友数据格式不兼容，请更新网关"
+            }
+            return
+        }
         if let message = packet["error"] as? String, !message.isEmpty {
             notice = message
             if packet["t"] as? String == "history" { loadingHistory = false }
