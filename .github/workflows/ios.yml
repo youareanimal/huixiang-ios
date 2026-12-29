@@ -1,0 +1,13 @@
+name: iOS
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc App/Models.swift Tests/Smoke.swift -o smoke && ./smoke
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: xcodebuild -project HuiXiang.xcodeproj -scheme HuiXiang -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build

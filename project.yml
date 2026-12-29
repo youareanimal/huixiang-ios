@@ -1,0 +1,26 @@
+name: HuiXiang
+packages:
+  Opus:
+    url: https://github.com/alta/swift-opus.git
+    revision: 6f3cb6bd3ffed1fe5f06d00a962d5c191a50daf8
+targets:
+  HuiXiang:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources: [App]
+    dependencies:
+      - package: Opus
+        product: Copus
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: app.huixiang.ios
+      SWIFT_VERSION: "5.0"
+      MARKETING_VERSION: 0.1.0
+      CURRENT_PROJECT_VERSION: 1
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 回响
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: 允许回响在语音频道中发送你的声音。
+        UIBackgroundModes: [audio]
